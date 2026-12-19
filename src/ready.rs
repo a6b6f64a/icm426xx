@@ -210,6 +210,12 @@ where
         Ok(fifo_count as usize / 20)
     }
 
+    /// WHO_AM_I value read from the device during initialization, one of
+    /// [`Device::WHO_AM_I`].
+    pub fn who_am_i(&self) -> u8 {
+        self._state.who_am_i
+    }
+
     /// Direct low level access to the underlying peripheral
     pub fn ll(&mut self) -> &mut crate::ll::ICM42688<SPI> {
         &mut self.ll

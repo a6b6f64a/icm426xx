@@ -7,8 +7,10 @@ This is a platform agnostic Rust driver for the ICM-426xx 6-axis motion sensor u
 
 Currently supported devices:
 
-- ICM-42688-P
-- ICM-42686-P
+- ICM-42688-P and ICM-42688-V, selected by the default `Icm42688` marker. The two parts report different WHO_AM_I values (0x47 and 0xDB) but share registers and full-scale ranges, so one marker accepts both. `Icm42688p` remains as an alias.
+- ICM-42686-P, selected by the `Icm42686p` marker (WHO_AM_I 0x44).
+
+After `initialize`, `who_am_i()` returns the value that matched.
 
 We support both the I2C and SPI interface, but currently only the SPI interface is tested. PRs are welcome!
 

@@ -8,6 +8,7 @@ use embedded_hal::delay::DelayNs;
 
 use core::marker::PhantomData;
 
+use crate::register_bank::{Mutation, Registers};
 use crate::{Device, Error, Ready, Uninitialized, ICM42688};
 
 /// Determines how the interrupt signal is generated.
@@ -52,6 +53,41 @@ pub enum OutputDataRate {
     Hz12_5,
 }
 
+/// Function of pin 9 (INTF_CONFIG5 `PIN9_FUNCTION`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Pin9Function {
+    /// Pin 9 is the INT2 interrupt output (default).
+    #[default]
+    Int2,
+    /// Pin 9 is the FSYNC input.
+    Fsync,
+    /// Pin 9 is an external CLKIN input. This also sets
+    /// `INTF_CONFIG1.RTC_MODE`, since the device then requires the clock.
+    Clkin,
+}
+
+/// Accelerometer power mode (PWR_MGMT0 `ACCEL_MODE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AccelMode {
+    /// Accelerometer off.
+    Off,
+    /// Low-power mode. Only valid for rates of 500 Hz or lower.
+    LowPower,
+    /// Low-noise mode (default).
+    #[default]
+    LowNoise,
+}
+
+/// INT1 pin drive circuit.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum InterruptDrive {
+    /// Open drain.
+    OpenDrain,
+    /// Push-pull (default).
+    #[default]
+    PushPull,
+}
+
 struct AafConfig {
     delt: u8,
     delt_sqr: u16,
@@ -80,6 +116,16 @@ pub struct Config {
     ///   last Output Data Rate (ODR) event. This corresponds to the
     ///   `TMST_DELTA_EN` register setting.
     pub timestamps_are_absolute: bool,
+    /// The drive circuit of the INT1 pin.
+    pub int1_drive: InterruptDrive,
+    /// The function of pin 9.
+    pub pin9_function: Pin9Function,
+    /// The accelerometer power mode.
+    pub accel_mode: AccelMode,
+    /// FIFO watermark in bytes (12 bits, max 4095). The interrupt fires once
+    /// the FIFO holds at least this many bytes. A "Packet 4" is 20 bytes; use
+    /// 1 to interrupt on every packet.
+    pub fifo_watermark: u16,
 }
 
 impl Default for Config {
@@ -89,6 +135,10 @@ impl Default for Config {
             int1_polarity: InterruptPolarity::ActiveHigh,
             rate: OutputDataRate::Hz200,
             timestamps_are_absolute: false,
+            int1_drive: InterruptDrive::PushPull,
+            pin9_function: Pin9Function::Int2,
+            accel_mode: AccelMode::LowNoise,
+            fifo_watermark: 20,
         }
     }
 }
@@ -112,6 +162,29 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
             InterruptPolarity::ActiveLow => 0,
         };
         (mode, polarity)
+    }
+
+    fn int1_drive_bit(config: &Config) -> u8 {
+        match config.int1_drive {
+            InterruptDrive::OpenDrain => 0,
+            InterruptDrive::PushPull => 1,
+        }
+    }
+
+    fn pin9_function_bits(config: &Config) -> u8 {
+        match config.pin9_function {
+            Pin9Function::Int2 => 0b00,
+            Pin9Function::Fsync => 0b01,
+            Pin9Function::Clkin => 0b10,
+        }
+    }
+
+    fn accel_mode_bits(config: &Config) -> u8 {
+        match config.accel_mode {
+            AccelMode::Off => 0b00,
+            AccelMode::LowPower => 0b10,
+            AccelMode::LowNoise => 0b11,
+        }
     }
 
     fn gyro_accel_odr(odr: OutputDataRate) -> u8 {
@@ -163,6 +236,116 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
         }
     }
 
+    // Register writes shared by the async and blocking `initialize`.
+
+    fn bank0_mutations(bank0: &mut Registers<'_, SPI, 0>, config: &Config) -> [Mutation<0>; 16] {
+        let (int1_mode, int1_polarity) = Self::int_config_bits(config);
+        let odr = Self::gyro_accel_odr(config.rate);
+        [
+            bank0.int_config().mutation(|w| {
+                w.int1_drive_circuit(Self::int1_drive_bit(config))
+                    .int1_mode(int1_mode)
+                    .int1_polarity(int1_polarity)
+            }),
+            bank0.fifo_config().mutation(|w| w.fifo_mode(11)),
+            bank0
+                .intf_config0()
+                .mutation(|w| w.fifo_count_endian(1).sensor_data_endian(1).ui_sifs_cfg(11)),
+            // Disable AFSR (undocumented adaptive scale change)
+            bank0.intf_config1().mutation(|w| {
+                w.afsr(0b01)
+                    .rtc_mode((config.pin9_function == Pin9Function::Clkin) as u8)
+            }),
+            bank0
+                .gyro_config0()
+                .mutation(|w| w.gyro_fs_sel(0b000).gyro_odr(odr)),
+            bank0
+                .accel_config0()
+                .mutation(|w| w.accel_fs_sel(0b000).accel_odr(odr)),
+            bank0.gyro_config1().mutation(|w| w.gyro_ui_filt_ord(0b0)),
+            bank0
+                .gyro_accel_config0()
+                .mutation(|w| w.accel_ui_filt_bw(0b00).gyro_ui_filt_bw(0b00)),
+            bank0.accel_config1().mutation(|w| w.accel_ui_filt_ord(0b0)),
+            bank0.tmst_config().mutation(|w| {
+                w.tmst_en(1)
+                    .tmst_delta_en((!config.timestamps_are_absolute) as u8)
+                    .tmst_to_regs_en(1)
+                    .tmst_res(1)
+                    .tmst_fsync_en(0)
+            }),
+            bank0.fifo_config1().mutation(|w| {
+                w.fifo_wm_gt_th(1)
+                    .fifo_hires_en(1)
+                    .fifo_temp_en(1)
+                    .fifo_gyro_en(1)
+                    .fifo_accel_en(1)
+                    .fifo_tmst_fsync_en(0)
+            }),
+            bank0
+                .fifo_config2()
+                .mutation(|w| w.fifo_wm_7_0(config.fifo_watermark as u8)),
+            bank0
+                .fifo_config3()
+                .mutation(|w| w.fifo_wm_11_8((config.fifo_watermark >> 8) as u8 & 0xF)),
+            // Clear interrupt on first FIFO byte read.
+            bank0.int_config0().mutation(|w| w.fifo_ths_int_clear(0b10)),
+            // Data sheet: For register INT_CONFIG1 (bank 0 register 0x64) bit 4
+            // INT_ASYNC_RESET, user should change setting to 0 from default setting
+            // of 1, for proper INT1 and INT2 pin operation.
+            bank0.int_config1().mutation(|w| w.int_async_reset(0)),
+            bank0.int_source0().mutation(|w| w.fifo_ths_int1_en(1)),
+        ]
+    }
+
+    fn bank1_mutations(
+        bank1: &mut Registers<'_, SPI, 1>,
+        config: &Config,
+        aaf: &AafConfig,
+    ) -> [Mutation<1>; 5] {
+        [
+            bank1
+                .gyro_config_static2()
+                .mutation(|w| w.gyro_nf_dis(0).gyro_aaf_dis(0)),
+            bank1
+                .gyro_config_static3()
+                .mutation(|w| w.gyro_aaf_delt(aaf.delt)),
+            bank1
+                .gyro_config_static4()
+                .mutation(|w| w.gyro_aaf_deltsqr_7_0(aaf.delt_sqr as u8)),
+            bank1.gyro_config_static5().mutation(|w| {
+                w.gyro_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
+                    .gyro_aaf_bitshift(aaf.bitshift)
+            }),
+            bank1
+                .intf_config5()
+                .mutation(|w| w.pin9_function(Self::pin9_function_bits(config))),
+        ]
+    }
+
+    fn bank2_mutations(bank2: &mut Registers<'_, SPI, 2>, aaf: &AafConfig) -> [Mutation<2>; 3] {
+        [
+            bank2
+                .accel_config_static2()
+                .mutation(|w| w.accel_aaf_dis(0).accel_aaf_delt(aaf.delt)),
+            bank2
+                .accel_config_static3()
+                .mutation(|w| w.accel_aaf_deltsqr_7_0(aaf.delt_sqr as u8)),
+            bank2.accel_config_static4().mutation(|w| {
+                w.accel_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
+                    .accel_aaf_bitshift(aaf.bitshift)
+            }),
+        ]
+    }
+
+    fn pwr_mgmt0_mutations(bank0: &mut Registers<'_, SPI, 0>, config: &Config) -> [Mutation<0>; 1] {
+        [bank0.pwr_mgmt0().mutation(|w| {
+            w.gyro_mode(0b11)
+                .accel_mode(Self::accel_mode_bits(config))
+                .temp_dis(0)
+        })]
+    }
+
     #[cfg(feature = "async")]
     pub async fn initialize(
         mut self,
@@ -189,160 +372,27 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         // Read the WHO_AM_I register to verify the device is present
         let who_am_i = bank0.who_am_i().async_read().await?.value();
-        if who_am_i != D::WHO_AM_I {
+        if !D::WHO_AM_I.contains(&who_am_i) {
             return Err(Error::WhoAmIMismatch(who_am_i));
         }
 
-        let (int1_mode, int1_polarity) = Self::int_config_bits(&config);
-        bank0
-            .int_config()
-            .async_modify(|_, w| {
-                w.int1_drive_circuit(1)
-                    .int1_mode(int1_mode)
-                    .int1_polarity(int1_polarity)
-            })
-            .await?;
-        bank0
-            .fifo_config()
-            .async_modify(|_, w| w.fifo_mode(11))
-            .await?;
-        bank0
-            .intf_config0()
-            .async_modify(|_, w| w.fifo_count_endian(1).sensor_data_endian(1).ui_sifs_cfg(11))
-            .await?;
-        // Disable AFSR (undocumented adaptive scale change)
-        bank0
-            .intf_config1()
-            .async_modify(|_, w| w.afsr(0b01))
-            .await?;
-
-        let odr = Self::gyro_accel_odr(config.rate);
-        bank0
-            .gyro_config0()
-            .async_modify(|_, w| w.gyro_fs_sel(0b000).gyro_odr(odr))
-            .await?;
-
-        bank0
-            .accel_config0()
-            .async_modify(|_, w| w.accel_fs_sel(0b000).accel_odr(odr))
-            .await?;
-
-        bank0
-            .gyro_config1()
-            .async_modify(|_, w| w.gyro_ui_filt_ord(0b0))
-            .await?;
-
-        bank0
-            .gyro_accel_config0()
-            .async_modify(|_, w| w.accel_ui_filt_bw(0b00).gyro_ui_filt_bw(0b00))
-            .await?;
-
-        bank0
-            .accel_config1()
-            .async_modify(|_, w| w.accel_ui_filt_ord(0b0))
-            .await?;
-        bank0
-            .tmst_config()
-            .async_modify(|_, w| {
-                w.tmst_en(1)
-                    .tmst_delta_en((!config.timestamps_are_absolute) as u8)
-                    .tmst_to_regs_en(1)
-                    .tmst_res(1)
-                    .tmst_fsync_en(0)
-            })
-            .await?;
-        bank0
-            .fifo_config1()
-            .async_modify(|_, w| {
-                w.fifo_wm_gt_th(1)
-                    .fifo_hires_en(1)
-                    .fifo_temp_en(1)
-                    .fifo_gyro_en(1)
-                    .fifo_accel_en(1)
-                    .fifo_tmst_fsync_en(0)
-            })
-            .await?;
-        // Watermark interrupt at 1 "Packet 4" (20 bytes).
-        bank0
-            .fifo_config2()
-            .async_modify(|_, w| w.fifo_wm_7_0(20))
-            .await?;
-        bank0
-            .fifo_config3()
-            .async_modify(|_, w| w.fifo_wm_11_8(0))
-            .await?;
-        // Clear interrupt on first FIFO byte read.
-        bank0
-            .int_config0()
-            .async_modify(|_, w| w.fifo_ths_int_clear(0b10))
-            .await?;
-        // Data sheet: For register INT_CONFIG1 (bank 0 register 0x64) bit 4
-        // INT_ASYNC_RESET, user should change setting to 0 from default setting
-        // of 1, for proper INT1 and INT2 pin operation.
-        bank0
-            .int_config1()
-            .async_modify(|_, w| w.int_async_reset(0))
-            .await?;
-        bank0
-            .int_source0()
-            .async_modify(|_, w| w.fifo_ths_int1_en(1))
-            .await?;
+        let mutations = Self::bank0_mutations(&mut bank0, &config);
+        bank0.apply_mutations(&mutations).await?;
 
         let aaf = Self::get_aaf_config(config.rate);
-
         // Set bank 1
         bank0.reg_bank_sel().async_write(|r| r.bank_sel(1)).await?;
         self.ll.set_bank(1);
         let mut bank1 = self.ll.bank::<1>();
-        bank1
-            .gyro_config_static2()
-            .async_modify(|_, w| w.gyro_nf_dis(0).gyro_aaf_dis(0))
-            .await?;
-
-        bank1
-            .gyro_config_static3()
-            .async_modify(|_, w| w.gyro_aaf_delt(aaf.delt))
-            .await?;
-
-        bank1
-            .gyro_config_static4()
-            .async_modify(|_, w| w.gyro_aaf_deltsqr_7_0(aaf.delt_sqr as u8))
-            .await?;
-
-        bank1
-            .gyro_config_static5()
-            .async_modify(|_, w| {
-                w.gyro_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
-                    .gyro_aaf_bitshift(aaf.bitshift)
-            })
-            .await?;
-
-        bank1
-            .intf_config5()
-            .async_modify(|_, w| w.pin9_function(0b00)) // Default, INT2
-            .await?;
+        let mutations = Self::bank1_mutations(&mut bank1, &config, &aaf);
+        bank1.apply_mutations(&mutations).await?;
 
         // Set bank 2
         bank1.reg_bank_sel().async_write(|r| r.bank_sel(2)).await?;
         self.ll.set_bank(2);
         let mut bank2 = self.ll.bank::<2>();
-        bank2
-            .accel_config_static2()
-            .async_modify(|_, w| w.accel_aaf_dis(0).accel_aaf_delt(aaf.delt))
-            .await?;
-
-        bank2
-            .accel_config_static3()
-            .async_modify(|_, w| w.accel_aaf_deltsqr_7_0(aaf.delt_sqr as u8))
-            .await?;
-
-        bank2
-            .accel_config_static4()
-            .async_modify(|_, w| {
-                w.accel_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
-                    .accel_aaf_bitshift(aaf.bitshift)
-            })
-            .await?;
+        let mutations = Self::bank2_mutations(&mut bank2, &aaf);
+        bank2.apply_mutations(&mutations).await?;
 
         // Set bank 0
         bank2.reg_bank_sel().async_write(|r| r.bank_sel(0)).await?;
@@ -350,18 +400,16 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         // Only enable gyro and accel when all registers are written
         // Refer to Section 12.9 of the datasheet
-        self.ll
-            .bank::<0>()
-            .pwr_mgmt0()
-            .async_modify(|_, w| w.gyro_mode(0b11).accel_mode(0b11).temp_dis(0))
-            .await?;
+        let mut bank0 = self.ll.bank::<0>();
+        let mutations = Self::pwr_mgmt0_mutations(&mut bank0, &config);
+        bank0.apply_mutations(&mutations).await?;
 
         // Delay for 200us per the datasheet after writing to PWR_MGMT0
         delay.delay_us(200).await;
 
         Ok(ICM42688 {
             ll: self.ll,
-            _state: Ready,
+            _state: Ready { who_am_i },
             _device: PhantomData,
         })
     }
@@ -391,127 +439,44 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         // Read the WHO_AM_I register to verify the device is present
         let who_am_i = bank0.who_am_i().read()?.value();
-        if who_am_i != D::WHO_AM_I {
+        if !D::WHO_AM_I.contains(&who_am_i) {
             return Err(Error::WhoAmIMismatch(who_am_i));
         }
 
-        let (int1_mode, int1_polarity) = Self::int_config_bits(&config);
-        bank0.int_config().modify(|_, w| {
-            w.int1_drive_circuit(1)
-                .int1_polarity(int1_polarity)
-                .int1_mode(int1_mode)
-        })?;
-        bank0.fifo_config().modify(|_, w| w.fifo_mode(11))?;
-        bank0
-            .intf_config0()
-            .modify(|_, w| w.fifo_count_endian(1).sensor_data_endian(1).ui_sifs_cfg(11))?;
-        // Disable AFSR (undocumented adaptive scale change)
-        bank0.intf_config1().modify(|_, w| w.afsr(0b01))?;
-
-        let odr = Self::gyro_accel_odr(config.rate);
-        bank0
-            .gyro_config0()
-            .modify(|_, w| w.gyro_fs_sel(0b000).gyro_odr(odr))?;
-
-        bank0
-            .accel_config0()
-            .modify(|_, w| w.accel_fs_sel(0b000).accel_odr(odr))?;
-
-        bank0
-            .gyro_config1()
-            .modify(|_, w| w.gyro_ui_filt_ord(0b0))?;
-
-        bank0
-            .gyro_accel_config0()
-            .modify(|_, w| w.accel_ui_filt_bw(0b00).gyro_ui_filt_bw(0b00))?;
-
-        bank0
-            .accel_config1()
-            .modify(|_, w| w.accel_ui_filt_ord(0b0))?;
-        bank0.tmst_config().modify(|_, w| {
-            w.tmst_en(1)
-                .tmst_delta_en((!config.timestamps_are_absolute) as u8)
-                .tmst_to_regs_en(1)
-                .tmst_res(1)
-                .tmst_fsync_en(0)
-        })?;
-        bank0.fifo_config1().modify(|_, w| {
-            w.fifo_wm_gt_th(1)
-                .fifo_hires_en(1)
-                .fifo_temp_en(1)
-                .fifo_gyro_en(1)
-                .fifo_accel_en(1)
-                .fifo_tmst_fsync_en(0)
-        })?;
-        // Watermark interrupt at 1 "Packet 4" (20 bytes).
-        bank0.fifo_config2().modify(|_, w| w.fifo_wm_7_0(20))?;
-        bank0.fifo_config3().modify(|_, w| w.fifo_wm_11_8(0))?;
-        // Clear interrupt on first FIFO byte read.
-        bank0
-            .int_config0()
-            .modify(|_, w| w.fifo_ths_int_clear(0b10))?;
-        // Data sheet: For register INT_CONFIG1 (bank 0 register 0x64) bit 4
-        // INT_ASYNC_RESET, user should change setting to 0 from default setting
-        // of 1, for proper INT1 and INT2 pin operation.
-        bank0.int_config1().modify(|_, w| w.int_async_reset(0))?;
-        bank0.int_source0().modify(|_, w| w.fifo_ths_int1_en(1))?;
+        let mutations = Self::bank0_mutations(&mut bank0, &config);
+        bank0.apply_mutations(&mutations)?;
 
         let aaf = Self::get_aaf_config(config.rate);
         // Set bank 1
         bank0.reg_bank_sel().write(|r| r.bank_sel(1))?;
         self.ll.set_bank(1);
         let mut bank1 = self.ll.bank::<1>();
-        bank1
-            .gyro_config_static2()
-            .modify(|_, w| w.gyro_nf_dis(0).gyro_aaf_dis(0))?;
-
-        bank1
-            .gyro_config_static3()
-            .modify(|_, w| w.gyro_aaf_delt(aaf.delt))?;
-
-        bank1
-            .gyro_config_static4()
-            .modify(|_, w| w.gyro_aaf_deltsqr_7_0(aaf.delt_sqr as u8))?;
-
-        bank1.gyro_config_static5().modify(|_, w| {
-            w.gyro_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
-                .gyro_aaf_bitshift(aaf.bitshift)
-        })?;
-
-        bank1.intf_config5().modify(|_, w| w.pin9_function(0b00))?; // Default, INT2
-
-        bank1.reg_bank_sel().write(|r| r.bank_sel(2))?;
+        let mutations = Self::bank1_mutations(&mut bank1, &config, &aaf);
+        bank1.apply_mutations(&mutations)?;
 
         // Set bank 2
+        bank1.reg_bank_sel().write(|r| r.bank_sel(2))?;
         self.ll.set_bank(2);
         let mut bank2 = self.ll.bank::<2>();
-        bank2
-            .accel_config_static2()
-            .modify(|_, w| w.accel_aaf_dis(0).accel_aaf_delt(aaf.delt))?;
-
-        bank2
-            .accel_config_static3()
-            .modify(|_, w| w.accel_aaf_deltsqr_7_0(aaf.delt_sqr as u8))?;
-
-        bank2.accel_config_static4().modify(|_, w| {
-            w.accel_aaf_deltsqr_11_8((aaf.delt_sqr >> 8) as u8)
-                .accel_aaf_bitshift(aaf.bitshift)
-        })?;
+        let mutations = Self::bank2_mutations(&mut bank2, &aaf);
+        bank2.apply_mutations(&mutations)?;
 
         // Set bank 0
         bank2.reg_bank_sel().write(|r| r.bank_sel(0))?;
         self.ll.set_bank(0);
-        self.ll
-            .bank::<0>()
-            .pwr_mgmt0()
-            .modify(|_, w| w.gyro_mode(0b11).accel_mode(0b11).temp_dis(0))?;
+
+        // Only enable gyro and accel when all registers are written
+        // Refer to Section 12.9 of the datasheet
+        let mut bank0 = self.ll.bank::<0>();
+        let mutations = Self::pwr_mgmt0_mutations(&mut bank0, &config);
+        bank0.apply_mutations(&mutations)?;
 
         // Delay for 200us per the datasheet after writing to PWR_MGMT0
         delay.delay_us(200);
 
         Ok(ICM42688 {
             ll: self.ll,
-            _state: Ready,
+            _state: Ready { who_am_i },
             _device: PhantomData,
         })
     }
@@ -519,5 +484,184 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
     /// Direct low level access to the underlying peripheral
     pub fn ll(&mut self) -> &mut crate::ll::ICM42688<SPI> {
         &mut self.ll
+    }
+}
+
+#[cfg(test)]
+mod test {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use embedded_hal::spi::{ErrorKind, ErrorType, Operation};
+    use embedded_hal_mock::eh1::delay::NoopDelay;
+
+    use super::*;
+    use crate::{Icm42686p, Icm42688};
+
+    /// SPI fake with a register file per bank; records every register write.
+    struct FakeBus {
+        regs: [[u8; 128]; 4],
+        bank: usize,
+        writes: Vec<(usize, u8, u8)>,
+    }
+
+    impl FakeBus {
+        fn new(who_am_i: u8) -> Self {
+            let mut regs = [[0; 128]; 4];
+            regs[0][0x75] = who_am_i;
+            Self {
+                regs,
+                bank: 0,
+                writes: Vec::new(),
+            }
+        }
+
+        fn exec(&mut self, ops: &mut [Operation<'_, u8>]) {
+            for op in ops {
+                match op {
+                    Operation::Write(buf) => {
+                        let reg = buf[0] & 0x7F;
+                        if reg == 0x76 {
+                            self.bank = (buf[1] & 3) as usize;
+                        }
+                        self.regs[self.bank][reg as usize] = buf[1];
+                        self.writes.push((self.bank, reg, buf[1]));
+                    }
+                    Operation::TransferInPlace(buf) => {
+                        buf[1] = self.regs[self.bank][(buf[0] & 0x7F) as usize];
+                    }
+                    _ => unreachable!("driver only uses write and transfer_in_place"),
+                }
+            }
+        }
+
+        /// Last value written to `reg` in `bank`.
+        fn last(&self, bank: usize, reg: u8) -> u8 {
+            self.writes
+                .iter()
+                .rev()
+                .find(|w| w.0 == bank && w.1 == reg)
+                .unwrap_or_else(|| panic!("no write to bank {bank} reg {reg:#x}"))
+                .2
+        }
+    }
+
+    impl ErrorType for FakeBus {
+        type Error = ErrorKind;
+    }
+
+    #[cfg(not(feature = "async"))]
+    impl embedded_hal::spi::SpiDevice for FakeBus {
+        fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), ErrorKind> {
+            self.exec(ops);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "async")]
+    impl embedded_hal_async::spi::SpiDevice for FakeBus {
+        async fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), ErrorKind> {
+            self.exec(ops);
+            Ok(())
+        }
+    }
+
+    async fn init<D: Device>(
+        who_am_i: u8,
+        config: Config,
+    ) -> Result<(FakeBus, u8), Error<ErrorKind>> {
+        let icm = ICM42688::<_, _, D>::new(FakeBus::new(who_am_i));
+        #[cfg(feature = "async")]
+        let icm = icm.initialize(NoopDelay::new(), config).await?;
+        #[cfg(not(feature = "async"))]
+        let icm = icm.initialize(NoopDelay::new(), config)?;
+        let matched = icm.who_am_i();
+        Ok((icm.release(), matched))
+    }
+
+    /// Drives the future by hand in blocking builds, where nothing awaits.
+    #[cfg(not(feature = "async"))]
+    fn run<T>(f: impl core::future::Future<Output = T>) -> T {
+        use core::task::{Context, Poll, Waker};
+        let mut f = core::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => unreachable!("blocking init never pends"),
+        }
+    }
+
+    #[cfg(feature = "async")]
+    fn run<T>(f: impl core::future::Future<Output = T>) -> T {
+        async_std::task::block_on(f)
+    }
+
+    #[test]
+    fn icm42688_accepts_p_and_v_ids() {
+        for id in [0x47, 0xDB] {
+            let (_, matched) =
+                run(init::<Icm42688>(id, Config::default())).unwrap_or_else(|_| panic!("{id:#x}"));
+            assert_eq!(matched, id);
+        }
+    }
+
+    #[test]
+    fn icm42686p_accepts_only_its_id() {
+        let (_, matched) = run(init::<Icm42686p>(0x44, Config::default())).unwrap();
+        assert_eq!(matched, 0x44);
+        for id in [0x47, 0xDB] {
+            let err = run(init::<Icm42686p>(id, Config::default())).err().unwrap();
+            assert!(
+                matches!(err, Error::WhoAmIMismatch(got) if got == id),
+                "{id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_other_ids() {
+        for id in [0x00, 0x44, 0x46, 0xDA, 0xFF] {
+            let err = run(init::<Icm42688>(id, Config::default())).err().unwrap();
+            assert!(
+                matches!(err, Error::WhoAmIMismatch(got) if got == id),
+                "{id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_keep_upstream_register_values() {
+        let (bus, _) = run(init::<Icm42688>(0x47, Config::default())).unwrap();
+        assert_eq!(bus.last(0, 0x14) & 0b011, 0b011, "push-pull, active high");
+        assert_eq!(bus.last(0, 0x4D) & 0b100, 0, "RTC_MODE off");
+        assert_eq!(bus.last(1, 0x7B) & 0b110, 0, "pin 9 is INT2");
+        assert_eq!(bus.last(0, 0x4E) & 0b11, 0b11, "accel LN");
+        assert_eq!(bus.last(0, 0x60), 20);
+        assert_eq!(bus.last(0, 0x61) & 0xF, 0);
+    }
+
+    #[test]
+    fn clkin_sets_rtc_mode_and_pin9() {
+        let config = Config {
+            pin9_function: Pin9Function::Clkin,
+            ..Config::default()
+        };
+        let (bus, _) = run(init::<Icm42688>(0x47, config)).unwrap();
+        assert_eq!(bus.last(0, 0x4D) & 0b100, 0b100, "RTC_MODE");
+        assert_eq!(bus.last(1, 0x7B) & 0b110, 0b100, "PIN9_FUNCTION = CLKIN");
+    }
+
+    #[test]
+    fn int1_accel_and_watermark_options() {
+        let config = Config {
+            int1_drive: InterruptDrive::OpenDrain,
+            int1_polarity: InterruptPolarity::ActiveLow,
+            accel_mode: AccelMode::LowPower,
+            fifo_watermark: 0x105,
+            ..Config::default()
+        };
+        let (bus, _) = run(init::<Icm42688>(0x47, config)).unwrap();
+        assert_eq!(bus.last(0, 0x14) & 0b011, 0, "open drain, active low");
+        assert_eq!(bus.last(0, 0x4E) & 0b11, 0b10, "accel LP");
+        assert_eq!(bus.last(0, 0x60), 0x05);
+        assert_eq!(bus.last(0, 0x61) & 0xF, 0x1);
     }
 }

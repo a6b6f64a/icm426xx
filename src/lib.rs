@@ -11,14 +11,19 @@ pub mod uninitialized;
 
 // Reexports.
 pub use fifo::{Sample, Timestamp};
-pub use uninitialized::{Config, InterruptMode, InterruptPolarity, OutputDataRate};
+pub use uninitialized::{
+    AccelMode, Config, InterruptDrive, InterruptMode, InterruptPolarity, OutputDataRate,
+    Pin9Function,
+};
 
 #[derive(Debug)]
 pub struct Uninitialized;
 
 /// Indicates that the `ICM42688` instance is ready to be used
 #[derive(Debug)]
-pub struct Ready;
+pub struct Ready {
+    who_am_i: u8,
+}
 
 /// Represents all possible errors that can occur in the icm426xx driver.
 #[derive(Debug)]
@@ -49,29 +54,34 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Trait describing a specific device variant in the ICM-426xx family.
+/// Trait describing a family of ICM-426xx parts that share a register map and
+/// full-scale ranges and differ only in their WHO_AM_I value.
 ///
 /// This trait is sealed and cannot be implemented outside of this crate.
 pub trait Device: sealed::Sealed {
-    /// Expected WHO_AM_I register value.
-    const WHO_AM_I: u8;
+    /// WHO_AM_I register values accepted by [`ICM42688::initialize`].
+    const WHO_AM_I: &'static [u8];
     /// Full-scale gyroscope range in degrees per second (for 20-bit FIFO mode).
     const GYRO_FULL_SCALE_DPS: f32;
     /// Full-scale accelerometer range in g (for 20-bit FIFO mode).
     const ACCEL_FULL_SCALE_G: f32;
 }
 
-/// Marker type for the ICM-42688-P variant.
+/// Marker type for the ICM-42688 family.
 ///
-/// WHO_AM_I = 0x47, gyro ±2000 dps, accel ±16g.
-pub struct Icm42688p;
+/// Covers the -P (WHO_AM_I = 0x47) and the -V (WHO_AM_I = 0xDB), which share
+/// registers and scales: gyro ±2000 dps, accel ±16g.
+pub struct Icm42688;
 
-impl sealed::Sealed for Icm42688p {}
-impl Device for Icm42688p {
-    const WHO_AM_I: u8 = 0x47;
+impl sealed::Sealed for Icm42688 {}
+impl Device for Icm42688 {
+    const WHO_AM_I: &'static [u8] = &[0x47, 0xDB];
     const GYRO_FULL_SCALE_DPS: f32 = 2000.0;
     const ACCEL_FULL_SCALE_G: f32 = 16.0;
 }
+
+/// Alias of [`Icm42688`], kept for existing users of the -P marker.
+pub type Icm42688p = Icm42688;
 
 /// Marker type for the ICM-42686-P variant.
 ///
@@ -80,7 +90,7 @@ pub struct Icm42686p;
 
 impl sealed::Sealed for Icm42686p {}
 impl Device for Icm42686p {
-    const WHO_AM_I: u8 = 0x44;
+    const WHO_AM_I: &'static [u8] = &[0x44];
     const GYRO_FULL_SCALE_DPS: f32 = 4000.0;
     const ACCEL_FULL_SCALE_G: f32 = 32.0;
 }
@@ -91,7 +101,7 @@ pub type ICM42686<SPI, State> = ICM42688<SPI, State, Icm42686p>;
 /// ICM42688 top-level driver
 ///
 /// The `D` type parameter selects the device variant and defaults to
-/// [`Icm42688p`]. Use [`Icm42686`] (a type alias) for the ICM-42686-P.
+/// [`Icm42688`]. Use [`Icm42686`] (a type alias) for the ICM-42686-P.
 ///
 /// Usage:
 ///
@@ -120,7 +130,7 @@ pub type ICM42686<SPI, State> = ICM42688<SPI, State, Icm42686p>;
 ///     }
 /// }
 /// ```
-pub struct ICM42688<SPI, State, D: Device = Icm42688p> {
+pub struct ICM42688<SPI, State, D: Device = Icm42688> {
     ll: crate::ll::ICM42688<SPI>,
     _state: State,
     _device: PhantomData<D>,
