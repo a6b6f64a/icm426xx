@@ -189,7 +189,7 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         // Read the WHO_AM_I register to verify the device is present
         let who_am_i = bank0.who_am_i().async_read().await?.value();
-        if who_am_i != D::WHO_AM_I {
+        if !D::WHO_AM_I.contains(&who_am_i) {
             return Err(Error::WhoAmIMismatch(who_am_i));
         }
 
@@ -361,7 +361,7 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         Ok(ICM42688 {
             ll: self.ll,
-            _state: Ready,
+            _state: Ready { who_am_i },
             _device: PhantomData,
         })
     }
@@ -391,7 +391,7 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         // Read the WHO_AM_I register to verify the device is present
         let who_am_i = bank0.who_am_i().read()?.value();
-        if who_am_i != D::WHO_AM_I {
+        if !D::WHO_AM_I.contains(&who_am_i) {
             return Err(Error::WhoAmIMismatch(who_am_i));
         }
 
@@ -511,7 +511,7 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
 
         Ok(ICM42688 {
             ll: self.ll,
-            _state: Ready,
+            _state: Ready { who_am_i },
             _device: PhantomData,
         })
     }
@@ -519,5 +519,124 @@ impl<SPI, D: Device> ICM42688<SPI, Uninitialized, D> {
     /// Direct low level access to the underlying peripheral
     pub fn ll(&mut self) -> &mut crate::ll::ICM42688<SPI> {
         &mut self.ll
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use embedded_hal::spi::{ErrorKind, ErrorType, Operation};
+    use embedded_hal_mock::eh1::delay::NoopDelay;
+
+    use super::*;
+    use crate::{Icm42686p, Icm42688};
+
+    /// SPI fake with a register file per bank.
+    struct FakeBus {
+        regs: [[u8; 128]; 4],
+        bank: usize,
+    }
+
+    impl FakeBus {
+        fn new(who_am_i: u8) -> Self {
+            let mut regs = [[0; 128]; 4];
+            regs[0][0x75] = who_am_i;
+            Self { regs, bank: 0 }
+        }
+
+        fn exec(&mut self, ops: &mut [Operation<'_, u8>]) {
+            for op in ops {
+                match op {
+                    Operation::Write(buf) => {
+                        let reg = buf[0] & 0x7F;
+                        if reg == 0x76 {
+                            self.bank = (buf[1] & 3) as usize;
+                        }
+                        self.regs[self.bank][reg as usize] = buf[1];
+                    }
+                    Operation::TransferInPlace(buf) => {
+                        buf[1] = self.regs[self.bank][(buf[0] & 0x7F) as usize];
+                    }
+                    _ => unreachable!("driver only uses write and transfer_in_place"),
+                }
+            }
+        }
+    }
+
+    impl ErrorType for FakeBus {
+        type Error = ErrorKind;
+    }
+
+    #[cfg(not(feature = "async"))]
+    impl embedded_hal::spi::SpiDevice for FakeBus {
+        fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), ErrorKind> {
+            self.exec(ops);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "async")]
+    impl embedded_hal_async::spi::SpiDevice for FakeBus {
+        async fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), ErrorKind> {
+            self.exec(ops);
+            Ok(())
+        }
+    }
+
+    async fn init<D: Device>(who_am_i: u8, config: Config) -> Result<u8, Error<ErrorKind>> {
+        let icm = ICM42688::<_, _, D>::new(FakeBus::new(who_am_i));
+        #[cfg(feature = "async")]
+        let icm = icm.initialize(NoopDelay::new(), config).await?;
+        #[cfg(not(feature = "async"))]
+        let icm = icm.initialize(NoopDelay::new(), config)?;
+        Ok(icm.who_am_i())
+    }
+
+    /// Drives the future by hand in blocking builds, where nothing awaits.
+    #[cfg(not(feature = "async"))]
+    fn run<T>(f: impl core::future::Future<Output = T>) -> T {
+        use core::task::{Context, Poll, Waker};
+        let mut f = core::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => unreachable!("blocking init never pends"),
+        }
+    }
+
+    #[cfg(feature = "async")]
+    fn run<T>(f: impl core::future::Future<Output = T>) -> T {
+        async_std::task::block_on(f)
+    }
+
+    #[test]
+    fn icm42688_accepts_p_and_v_ids() {
+        for id in [0x47, 0xDB] {
+            let matched =
+                run(init::<Icm42688>(id, Config::default())).unwrap_or_else(|_| panic!("{id:#x}"));
+            assert_eq!(matched, id);
+        }
+    }
+
+    #[test]
+    fn icm42686p_accepts_only_its_id() {
+        let matched = run(init::<Icm42686p>(0x44, Config::default())).unwrap();
+        assert_eq!(matched, 0x44);
+        for id in [0x47, 0xDB] {
+            let err = run(init::<Icm42686p>(id, Config::default())).err().unwrap();
+            assert!(
+                matches!(err, Error::WhoAmIMismatch(got) if got == id),
+                "{id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_other_ids() {
+        for id in [0x00, 0x44, 0x46, 0xDA, 0xFF] {
+            let err = run(init::<Icm42688>(id, Config::default())).err().unwrap();
+            assert!(
+                matches!(err, Error::WhoAmIMismatch(got) if got == id),
+                "{id:#x}"
+            );
+        }
     }
 }
