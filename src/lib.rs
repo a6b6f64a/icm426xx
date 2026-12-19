@@ -11,7 +11,10 @@ pub mod uninitialized;
 
 // Reexports.
 pub use fifo::{Sample, Timestamp};
-pub use uninitialized::{Config, InterruptMode, InterruptPolarity, OutputDataRate};
+pub use uninitialized::{
+    AccelMode, Config, InterruptDrive, InterruptMode, InterruptPolarity, OutputDataRate,
+    Pin9Function,
+};
 
 #[derive(Debug)]
 pub struct Uninitialized;
